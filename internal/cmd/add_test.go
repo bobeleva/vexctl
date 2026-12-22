@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 
 	"github.com/openvex/go-vex/pkg/vex"
@@ -134,4 +135,114 @@ func TestPinStatementDatesRejectsLaterStatements(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Error(t, pinStatementDates(doc, time.Date(2023, 1, 15, 0, 0, 0, 0, time.UTC)))
+}
+
+// invariantDoc has two product and vulnerability pairs whose effective
+// statement depends on an undated statement keeping the date it inherits, and
+// one pair with dated statements only. The document has a last_updated date
+// later than all of them.
+const invariantDoc = `{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://openvex.dev/docs/test/vex-invariant",
+  "author": "Test Author",
+  "timestamp": "2023-01-01T00:00:00Z",
+  "last_updated": "2023-03-01T00:00:00Z",
+  "version": 3,
+  "statements": [
+    {
+      "vulnerability": {"name": "CVE-2023-1111"},
+      "products": [{"@id": "pkg:generic/demo@1.0.0"}],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present"
+    },
+    {
+      "timestamp": "2023-02-01T00:00:00Z",
+      "vulnerability": {"name": "CVE-2023-1111"},
+      "products": [{"@id": "pkg:generic/demo@1.0.0"}],
+      "status": "affected",
+      "action_statement": "Upgrade demo to 1.0.1"
+    },
+    {
+      "vulnerability": {"name": "CVE-2023-2222"},
+      "products": [{"@id": "pkg:generic/lib@2.0.0"}],
+      "status": "affected",
+      "action_statement": "Upgrade lib to 2.0.1"
+    },
+    {
+      "timestamp": "2023-02-15T00:00:00Z",
+      "vulnerability": {"name": "CVE-2023-2222"},
+      "products": [{"@id": "pkg:generic/lib@2.0.0"}],
+      "status": "fixed"
+    },
+    {
+      "timestamp": "2023-01-10T00:00:00Z",
+      "vulnerability": {"name": "CVE-2023-3333"},
+      "products": [{"@id": "pkg:generic/other@3.0.0"}],
+      "status": "under_investigation"
+    }
+  ]
+}`
+
+// effective describes the statement that applies to a product and
+// vulnerability, with the date it has or inherits from the document.
+func effective(t *testing.T, doc *vex.VEX, product, vuln string) string {
+	t.Helper()
+	s := doc.EffectiveStatement(product, vuln)
+	require.NotNilf(t, s, "no statement for %s and %s", product, vuln)
+	date := doc.Timestamp
+	if s.Timestamp != nil {
+		date = s.Timestamp
+	}
+	return fmt.Sprintf("%s %s %q %s", s.Status, s.Justification, s.ActionStatement, date.UTC().Format(time.RFC3339))
+}
+
+// TestAddKeepsUntouchedEffectiveStatements checks an invariant of add: for
+// every product and vulnerability pair in the input, the effective statement
+// is the same before and after add, unless the added statement is about that
+// pair (regression test for openvex/vexctl#532).
+func TestAddKeepsUntouchedEffectiveStatements(t *testing.T) {
+	t.Setenv("SOURCE_DATE_EPOCH", "2023-04-01T00:00:00Z")
+
+	for _, tc := range []struct {
+		name, product, vuln string
+	}{
+		{"unrelated pair", "pkg:generic/unrelated@9.0.0", "CVE-2023-9999"},
+		{"existing pair", "pkg:generic/demo@1.0.0", "CVE-2023-1111"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			inPath := filepath.Join(dir, "in.openvex.json")
+			outPath := filepath.Join(dir, "out.openvex.json")
+			require.NoError(t, os.WriteFile(inPath, []byte(invariantDoc), 0o600))
+
+			before, err := vex.Parse([]byte(invariantDoc))
+			require.NoError(t, err)
+
+			// a command of its own: add keeps its options between runs
+			root := &cobra.Command{Use: appname}
+			addAdd(root)
+			root.SetArgs([]string{"add", "--file", outPath, inPath, tc.product, tc.vuln, string(vex.StatusFixed)})
+			require.NoError(t, root.Execute())
+
+			after, err := vex.Open(outPath)
+			require.NoError(t, err)
+
+			pairs := map[[2]string]struct{}{}
+			for i := range before.Statements {
+				for _, p := range before.Statements[i].Products {
+					pairs[[2]string{p.ID, string(before.Statements[i].Vulnerability.Name)}] = struct{}{}
+				}
+			}
+			require.Len(t, pairs, 3)
+
+			for pair := range pairs {
+				got := effective(t, after, pair[0], pair[1])
+				if pair[0] == tc.product && pair[1] == tc.vuln {
+					require.Equalf(t, "fixed  \"\" 2023-04-01T00:00:00Z", got, "added pair %v", pair)
+					continue
+				}
+				require.Equalf(t, effective(t, before, pair[0], pair[1]), got, "untouched pair %v", pair)
+			}
+		})
+	}
 }
