@@ -7,6 +7,7 @@ package cmd
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -187,6 +188,26 @@ const invariantDoc = `{
   ]
 }`
 
+// datedDoc takes the document's timestamp and last_updated dates and those of
+// its only statement.
+const datedDoc = `{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://openvex.dev/docs/test/vex-dated",
+  "author": "Test Author",
+  "timestamp": "%s",
+  "last_updated": "%s",
+  "version": 1,
+  "statements": [
+    {
+      "timestamp": "%s",
+      "last_updated": "%s",
+      "vulnerability": {"name": "CVE-2023-1111"},
+      "products": [{"@id": "pkg:generic/demo@1.0.0"}],
+      "status": "fixed"
+    }
+  ]
+}`
+
 // effective describes the statement that applies to a product and
 // vulnerability, with the date it has or inherits from the document.
 func effective(t *testing.T, doc *vex.VEX, product, vuln string) string {
@@ -198,6 +219,29 @@ func effective(t *testing.T, doc *vex.VEX, product, vuln string) string {
 		date = s.Timestamp
 	}
 	return fmt.Sprintf("%s %s %q %s", s.Status, s.Justification, s.ActionStatement, date.UTC().Format(time.RFC3339))
+}
+
+// runAdd adds a statement with status fixed to a document and returns the
+// document that add writes. It builds a command of its own, because add keeps
+// its options between runs.
+func runAdd(t *testing.T, doc, product, vuln string) ([]byte, error) {
+	t.Helper()
+	dir := t.TempDir()
+	inPath := filepath.Join(dir, "in.openvex.json")
+	outPath := filepath.Join(dir, "out.openvex.json")
+	require.NoError(t, os.WriteFile(inPath, []byte(doc), 0o600))
+
+	root := &cobra.Command{Use: appname}
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+	addAdd(root)
+	root.SetArgs([]string{"add", "--file", outPath, inPath, product, vuln, string(vex.StatusFixed)})
+	if err := root.Execute(); err != nil {
+		return nil, err
+	}
+	written, err := os.ReadFile(outPath)
+	require.NoError(t, err)
+	return written, nil
 }
 
 // filtered runs filter's code on a report with one result for each
@@ -241,21 +285,12 @@ func TestAddKeepsUntouchedEffectiveStatements(t *testing.T) {
 		{"existing pair", "pkg:generic/demo@1.0.0", "CVE-2023-1111"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			inPath := filepath.Join(dir, "in.openvex.json")
-			outPath := filepath.Join(dir, "out.openvex.json")
-			require.NoError(t, os.WriteFile(inPath, []byte(invariantDoc), 0o600))
-
 			before, err := vex.Parse([]byte(invariantDoc))
 			require.NoError(t, err)
 
-			// a command of its own: add keeps its options between runs
-			root := &cobra.Command{Use: appname}
-			addAdd(root)
-			root.SetArgs([]string{"add", "--file", outPath, inPath, tc.product, tc.vuln, string(vex.StatusFixed)})
-			require.NoError(t, root.Execute())
-
-			after, err := vex.Open(outPath)
+			written, err := runAdd(t, invariantDoc, tc.product, tc.vuln)
+			require.NoError(t, err)
+			after, err := vex.Parse(written)
 			require.NoError(t, err)
 
 			pairs := map[[2]string]struct{}{}
@@ -281,12 +316,68 @@ func TestAddKeepsUntouchedEffectiveStatements(t *testing.T) {
 					untouched = append(untouched, pair[1])
 				}
 			}
-			written, err := os.ReadFile(outPath)
-			require.NoError(t, err)
 			require.Equal(
 				t, filtered(t, []byte(invariantDoc), untouched), filtered(t, written, untouched),
 				"results left by filter",
 			)
 		})
+	}
+}
+
+// TestAddChangesNothingElse checks the whole document that add writes: the
+// version, the last_updated date, the dates that undated statements inherit
+// and the new statement at the end are all that differs from the input.
+func TestAddChangesNothingElse(t *testing.T) {
+	t.Setenv("SOURCE_DATE_EPOCH", "2023-04-01T00:00:00Z")
+	addDate := time.Date(2023, 4, 1, 0, 0, 0, 0, time.UTC)
+
+	want, err := vex.Parse([]byte(invariantDoc))
+	require.NoError(t, err)
+	want.Version = 4
+	want.LastUpdated = &addDate
+	for i := range want.Statements {
+		if want.Statements[i].Timestamp == nil {
+			want.Statements[i].Timestamp = want.Timestamp
+		}
+	}
+
+	written, err := runAdd(t, invariantDoc, "pkg:generic/unrelated@9.0.0", "CVE-2023-9999")
+	require.NoError(t, err)
+	got, err := vex.Parse(written)
+	require.NoError(t, err)
+
+	require.Len(t, got.Statements, len(want.Statements)+1)
+	added := got.Statements[len(want.Statements)]
+	require.Equal(t, vex.StatusFixed, added.Status)
+	require.True(t, added.Matches("CVE-2023-9999", "pkg:generic/unrelated@9.0.0", nil))
+
+	got.Statements = got.Statements[:len(want.Statements)]
+	require.Equal(t, want, got)
+}
+
+// TestAddDates checks each date in the document against the date of the new
+// statement: the same date is accepted and a later one is an error.
+func TestAddDates(t *testing.T) {
+	t.Setenv("SOURCE_DATE_EPOCH", "2023-04-01T00:00:00Z")
+	const earlier = "2023-01-01T00:00:00Z"
+
+	for i, name := range []string{
+		"document timestamp", "document last_updated", "statement timestamp", "statement last_updated",
+	} {
+		for date, accepted := range map[string]bool{
+			"2023-04-01T00:00:00Z": true,
+			"2023-04-01T00:00:01Z": false,
+		} {
+			t.Run(name+" "+date, func(t *testing.T) {
+				dates := []any{earlier, earlier, earlier, earlier}
+				dates[i] = date
+				_, err := runAdd(t, fmt.Sprintf(datedDoc, dates...), "pkg:generic/unrelated@9.0.0", "CVE-2023-9999")
+				if accepted {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, "date cannot be")
+				}
+			})
+		}
 	}
 }
