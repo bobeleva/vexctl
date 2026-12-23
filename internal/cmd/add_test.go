@@ -12,10 +12,14 @@ import (
 	"testing"
 	"time"
 
+	gosarif "github.com/owenrumney/go-sarif/sarif"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 
+	"github.com/openvex/go-vex/pkg/sarif"
 	"github.com/openvex/go-vex/pkg/vex"
+
+	"github.com/openvex/vexctl/pkg/ctl"
 )
 
 const sampleDoc = `{
@@ -196,10 +200,37 @@ func effective(t *testing.T, doc *vex.VEX, product, vuln string) string {
 	return fmt.Sprintf("%s %s %q %s", s.Status, s.Justification, s.ActionStatement, date.UTC().Format(time.RFC3339))
 }
 
+// filtered runs filter's code on a report with one result for each
+// vulnerability and returns the vulnerabilities that are left. The document is
+// parsed again for every call, because filter sorts its statements.
+func filtered(t *testing.T, data []byte, vulns []string) []string {
+	t.Helper()
+	doc, err := vex.Parse(data)
+	require.NoError(t, err)
+
+	report := sarif.New()
+	run := gosarif.NewRun("scanner", "https://example.com")
+	for _, v := range vulns {
+		run.AddResult(v)
+	}
+	report.Runs = append(report.Runs, run)
+
+	report, err = ctl.New().Apply(report, []*vex.VEX{doc})
+	require.NoError(t, err)
+
+	left := make([]string, 0, len(vulns))
+	for _, res := range report.Runs[0].Results {
+		left = append(left, *res.RuleID)
+	}
+	return left
+}
+
 // TestAddKeepsUntouchedEffectiveStatements checks an invariant of add: for
 // every product and vulnerability pair in the input, the effective statement
 // is the same before and after add, unless the added statement is about that
-// pair (regression test for openvex/vexctl#532).
+// pair (regression test for openvex/vexctl#532). The same has to hold for what
+// filter leaves in a report. Filter goes by the vulnerability alone, so there
+// the comparison leaves out the vulnerability of the added statement.
 func TestAddKeepsUntouchedEffectiveStatements(t *testing.T) {
 	t.Setenv("SOURCE_DATE_EPOCH", "2023-04-01T00:00:00Z")
 
@@ -243,6 +274,19 @@ func TestAddKeepsUntouchedEffectiveStatements(t *testing.T) {
 				}
 				require.Equalf(t, effective(t, before, pair[0], pair[1]), got, "untouched pair %v", pair)
 			}
+
+			untouched := []string{}
+			for pair := range pairs {
+				if pair[1] != tc.vuln {
+					untouched = append(untouched, pair[1])
+				}
+			}
+			written, err := os.ReadFile(outPath)
+			require.NoError(t, err)
+			require.Equal(
+				t, filtered(t, []byte(invariantDoc), untouched), filtered(t, written, untouched),
+				"results left by filter",
+			)
 		})
 	}
 }
